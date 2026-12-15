@@ -1,16 +1,27 @@
 """Leitura dos TXT e geração dos documentos por placa (sem interface)."""
+from __future__ import annotations
+
+import csv
+import io
+import os
 import re
+import shutil
+import unicodedata
+import zipfile
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
+from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path, PurePosixPath
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Pt
 from openpyxl import Workbook, load_workbook
+from openpyxl.utils.datetime import from_excel, to_excel
+from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Font, PatternFill
 
 PLACA = r"[A-Z]{3}\d[A-Z0-9]\d{2}"
@@ -26,6 +37,8 @@ RE_DATA = re.compile(r"DATA\s+MOVIMENTO\s*:\s*(\d{2}/\d{2}/\d{4})")
 RE_TPREG = re.compile(r"^\s*TP\s*REG\b")
 
 MARCADOR = "{{CONTEUDO}}"
+NOME_TXT = "IPVA0610 Z-1ZMT0.txt"   # arquivo procurado em cada dia
+MAX_DIAS = 7                        # quantos dias depois da data da planilha tentar
 
 
 @dataclass
@@ -42,48 +55,237 @@ class Registro:
     rodape: list = field(default_factory=list)
     saida: str = ""
     status: str = ""
+    origem: str = ""
+    dias: int = 0
 
 
-# ---------------------------------------------------------------- placas
-def extrair_placas(texto):
-    """Devolve (placas válidas sem repetição, trechos ignorados)."""
-    placas, ignorados = [], []
-    for trecho in re.split(r"[\n,;\t|]+", texto.upper()):
-        trecho = trecho.strip()
-        if not trecho:
+# ---------------------------------------------------------------- planilha
+@dataclass
+class Linha:
+    n: int
+    data: date | None = None
+    valor: Decimal | None = None
+    placa: str = ""
+    bruto: tuple = ()
+    status: str = ""
+    obs: list = field(default_factory=list)
+    regs: list = field(default_factory=list)
+    docs: list = field(default_factory=list)
+    origem: str = ""
+    dia_pasta: date | None = None
+    dias: int = 0
+
+
+def _norm(t):
+    t = unicodedata.normalize("NFD", str(t or "")).encode("ascii", "ignore").decode()
+    return t.lower().strip()
+
+
+def parse_data(v):
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        n = int(v)
+        if n >= 19000101:
+            v = str(n)
+        else:
+            try:
+                return from_excel(n).date()
+            except Exception:
+                return None
+    partes = str(v or "").strip().split()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d", "%Y%m%d", "%d/%m/%y"):
+        try:
+            d = datetime.strptime(partes[0], fmt).date() if partes else None
+        except ValueError:
             continue
-        junto = re.sub(r"[\s\-.]", "", trecho)
-        if RE_PLACA.fullmatch(junto):
-            achadas = [junto]
-        else:  # várias placas separadas por espaço
-            achadas = []
-            for parte in trecho.split():
-                parte = parte.replace("-", "")
-                if RE_PLACA.fullmatch(parte):
-                    achadas.append(parte)
-                else:
-                    ignorados.append(parte)
-        placas.extend(p for p in achadas if p not in placas)
-    return placas, ignorados
+        if d and 2000 <= d.year <= 2099:
+            return d
+    return None
 
 
-def importar_placas(caminho):
-    """Lê placas de um Excel (.xlsx/.xlsm), CSV ou TXT."""
+def parse_valor(v):
+    if v is None or isinstance(v, bool) or str(v).strip() == "":
+        return None
+    if isinstance(v, (int, float, Decimal)):
+        d = Decimal(str(v))
+    else:
+        s = re.sub(r"[^\d,.\-]", "", str(v))
+        if not s:
+            return None
+        if "," in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif s.count(".") > 1 or re.fullmatch(r"-?\d{1,3}\.\d{3}", s):
+            s = s.replace(".", "")
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            return None
+    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if d >= 0 else None
+
+
+def parse_placa(v):
+    s = re.sub(r"[\s\-.]", "", str(v or "")).upper()
+    return s if RE_PLACA.fullmatch(s) else None
+
+
+def _linhas_brutas(caminho):
     caminho = Path(caminho)
     if caminho.suffix.lower() in (".xlsx", ".xlsm"):
         wb = load_workbook(caminho, read_only=True, data_only=True)
-        celulas = [str(c) for ws in wb.worksheets
-                   for linha in ws.iter_rows(values_only=True)
-                   for c in linha if c is not None]
-        wb.close()
-        texto = "\n".join(celulas)
-    else:
-        dados = caminho.read_bytes()
         try:
-            texto = dados.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            texto = dados.decode("cp1252", errors="replace")
-    return extrair_placas(texto)[0]
+            ws = wb.worksheets[0]
+            ws.reset_dimensions()
+            return [tuple(l) for l in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+    dados = caminho.read_bytes()
+    try:
+        texto = dados.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = dados.decode("cp1252", errors="replace")
+    primeira = texto.split("\n", 1)[0]
+    delim = ";" if primeira.count(";") >= primeira.count(",") else ","
+    return [tuple(l) for l in csv.reader(io.StringIO(texto), delimiter=delim)]
+
+
+def ler_planilha(caminho):
+    """Lê Data, Valor e Placa. Aceita cabeçalho ou colunas na ordem Data, Valor, Placa."""
+    brutas = _linhas_brutas(caminho)
+    cols, inicio = {"data": 0, "valor": 1, "placa": 2}, 0
+    for i, l in enumerate(brutas):
+        if all(c in (None, "") for c in l):
+            continue
+        nomes = [_norm(c) for c in l]
+        achou = {k: next((j for j, nm in enumerate(nomes) if k in nm), None) for k in cols}
+        if all(j is not None for j in achou.values()):
+            cols, inicio = achou, i + 1
+        break
+
+    linhas = []
+    for i in range(inicio, len(brutas)):
+        l = brutas[i]
+        d, v, p = (l[cols[k]] if cols[k] < len(l) else None for k in ("data", "valor", "placa"))
+        if all(c is None or str(c).strip() == "" for c in (d, v, p)):
+            continue
+        ln = Linha(i + 1, bruto=(d, v, p))
+        ln.data, ln.valor, ln.placa = parse_data(d), parse_valor(v), parse_placa(p) or ""
+        erros = [txt for ok, txt in ((ln.data, "DATA INVÁLIDA"), (ln.valor is not None, "VALOR INVÁLIDO"),
+                                     (ln.placa, "PLACA INVÁLIDA (7 caracteres)")) if not ok]
+        ln.status = "; ".join(erros)
+        linhas.append(ln)
+    return linhas
+
+
+def criar_modelo_planilha(caminho):
+    """Planilha vazia com os cabeçalhos e validações (placa com 7 caracteres)."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Dados"
+    ws.append(["Data", "Valor", "Placa"])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="CC092F")
+    for letra, larg in zip("ABC", (16, 16, 14)):
+        ws.column_dimensions[letra].width = larg
+    ultimo = 3000
+    for r in range(2, ultimo + 1):
+        ws.cell(r, 1).number_format = "dd/mm/yyyy"
+        ws.cell(r, 2).number_format = "#,##0.00"
+        ws.cell(r, 3).number_format = "@"
+    regras = (
+        ("A", dict(type="date", operator="between", formula1=str(int(to_excel(datetime(2000, 1, 1)))),
+                   formula2=str(int(to_excel(datetime(2099, 12, 31))))),
+         "Informe uma data válida, por exemplo 14/04/2025."),
+        ("B", dict(type="decimal", operator="greaterThanOrEqual", formula1="0"),
+         "Informe um valor numérico, por exemplo 1234,56."),
+        ("C", dict(type="textLength", operator="equal", formula1="7"),
+         "A placa deve ter exatamente 7 caracteres (sem hífen)."),
+    )
+    for col, args, msg in regras:
+        dv = DataValidation(allow_blank=True, showErrorMessage=True, errorTitle="Valor inválido",
+                            error=msg, **args)
+        dv.add(f"{col}2:{col}{ultimo}")
+        ws.add_data_validation(dv)
+    ws.freeze_panes = "A2"
+    wb.save(caminho)
+
+
+# ---------------------------------------------------------------- pastas
+@dataclass
+class Origem:
+    dia: date
+    dias: int
+    caminho: Path
+    membro: str | None
+    rotulo: str
+
+
+def _filhos(base, teste):
+    try:
+        entradas = sorted(os.scandir(base), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+    return [e for e in entradas if teste(e)]
+
+
+def _txt_em_pasta(pasta):
+    alvo = NOME_TXT.lower()
+    for atual, subs, arquivos in os.walk(pasta):
+        for a in sorted(arquivos):
+            if a.lower() == alvo:
+                return Path(atual) / a
+        if len(Path(atual).relative_to(pasta).parts) >= 3:
+            subs.clear()
+    return None
+
+
+def _txt_em_zip(caminho):
+    alvo = NOME_TXT.lower()
+    with zipfile.ZipFile(caminho) as zf:
+        for info in zf.infolist():
+            nome = PurePosixPath(info.filename.replace("\\", "/")).name
+            if not info.is_dir() and nome.lower() == alvo:
+                return info.filename
+    return None
+
+
+def achar_txt(raiz, dia_planilha, avisos):
+    """Procura o TXT do dia seguinte e, se não houver, dos próximos dias."""
+    raiz = Path(raiz)
+    for n in range(1, MAX_DIAS + 1):
+        d = dia_planilha + timedelta(days=n)
+        alvo = d.strftime("%Y%m%d")
+        for ano in _filhos(raiz, lambda e: e.is_dir() and e.name.strip() == str(d.year)):
+            for mes in _filhos(ano.path, lambda e: e.is_dir() and re.match(rf"{d.month:02d}(?!\d)", e.name.strip())):
+                dias = _filhos(mes.path, lambda e: (e.is_dir() and e.name.strip() == alvo) or (
+                    e.is_file() and e.name.lower().endswith(".zip") and e.name[:-4].strip() == alvo))
+                for e in sorted(dias, key=lambda e: not e.is_dir()):   # pasta antes do zip
+                    caminho = Path(e.path)
+                    rel = caminho.relative_to(raiz)
+                    try:
+                        if e.is_dir():
+                            txt = _txt_em_pasta(caminho)
+                            if txt:
+                                return Origem(d, n, txt, None, str(txt.relative_to(raiz)))
+                        else:
+                            membro = _txt_em_zip(caminho)
+                            if membro:
+                                return Origem(d, n, caminho, membro, f"{rel} > {membro}")
+                    except (OSError, zipfile.BadZipFile) as erro:
+                        avisos.append(f"{e.name}: não foi possível abrir ({erro})")
+    return None
+
+
+def _preparar(origem, temp):
+    if origem.membro is None:
+        return origem.caminho
+    destino = Path(temp) / f"{origem.dia:%Y%m%d}.txt"
+    with zipfile.ZipFile(origem.caminho) as zf, zf.open(origem.membro) as src, open(destino, "wb") as out:
+        shutil.copyfileobj(src, out)
+    return destino
 
 
 # ---------------------------------------------------------------- leitura
@@ -239,85 +441,155 @@ class ConversorPDF:
 
 
 # ---------------------------------------------------------------- processo
-def gerar(txts, placas, modelo, destino, word=True, pdf=False, avisar=None):
-    """Executa tudo. avisar(fração, mensagem) atualiza a tela."""
+def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
+    """Lê a planilha, localiza o TXT de cada data e gera um documento por registro."""
     avisar = avisar or (lambda *_: None)
     if not (word or pdf):
         raise ValueError("Marque Word, PDF ou os dois.")
     if not Path(modelo).is_file():
         raise FileNotFoundError(f"Modelo não encontrado: {modelo}")
+    if not Path(raiz).is_dir():
+        raise FileNotFoundError(f"Pasta de pesquisa não encontrada: {raiz}")
 
-    registros = []
-    for i, txt in enumerate(txts):
-        nome = Path(txt).name
-        registros += ler_txt(txt, placas, lambda f: avisar(
-            (i + f) / len(txts) * 0.4, f"Lendo {nome}..."))
+    linhas = ler_planilha(planilha)
+    if not linhas:
+        raise ValueError("A planilha não tem linhas preenchidas.")
 
-    validos = []
-    for reg in registros:
-        if len(reg.linhas) < 2:
-            reg.status = "NÃO GERADO: registro incompleto (sem linha do valor)"
-        elif not reg.cabecalho or not reg.colunas:
-            reg.status = "NÃO GERADO: cabeçalho da página não encontrado"
-        elif not reg.rodape:
-            reg.status = "NÃO GERADO: TXT sem o bloco TP REG final"
+    # linhas repetidas na planilha
+    vistas_linha = {}
+    for ln in linhas:
+        if ln.status:
+            continue
+        chave = (ln.data, ln.valor, ln.placa)
+        if chave in vistas_linha:
+            ln.status = f"LINHA DUPLICADA (igual à linha {vistas_linha[chave]})"
         else:
-            validos.append(reg)
+            vistas_linha[chave] = ln.n
 
+    # 1) localizar o TXT de cada data
+    pendentes = [ln for ln in linhas if not ln.status]
+    origens, grupos = {}, {}
+    datas = sorted({ln.data for ln in pendentes})
+    for i, d in enumerate(datas):
+        avisar(0.08 * i / max(len(datas), 1), f"Procurando pasta de {d:%d/%m/%Y}...")
+        avisos = []
+        origens[d] = (achar_txt(raiz, d, avisos), avisos)
+    for ln in pendentes:
+        origem, avisos = origens[ln.data]
+        ln.obs += avisos
+        if origem is None:
+            ln.status = (f"TXT NÃO ENCONTRADO (pastas de {ln.data + timedelta(days=1):%d/%m/%Y} "
+                         f"a {ln.data + timedelta(days=MAX_DIAS):%d/%m/%Y})")
+            continue
+        ln.origem, ln.dia_pasta, ln.dias = origem.rotulo, origem.dia, origem.dias
+        if origem.dias > 1:
+            ln.obs.append(f"Dados na pasta de {origem.dia:%d/%m/%Y} ({origem.dias} dias após a data)")
+        grupos.setdefault((str(origem.caminho), origem.membro), (origem, []))[1].append(ln)
+
+    # 2) ler cada TXT uma vez e casar placa + valor
+    usados = {}
+    for gi, (origem, lns) in enumerate(grupos.values()):
+        placas = {ln.placa for ln in lns}
+        with tempfile.TemporaryDirectory() as temp:
+            arquivo = _preparar(origem, temp)
+            regs = ler_txt(arquivo, placas, lambda f: avisar(
+                0.08 + 0.42 * (gi + f) / len(grupos), f"Lendo {origem.dia:%d/%m/%Y}..."))
+        indice = {}
+        for r in regs:
+            r.arquivo, r.origem, r.dias = origem.rotulo, origem.rotulo, origem.dias
+            indice.setdefault(r.placa, []).append(r)
+        for ln in lns:
+            achados = indice.get(ln.placa, [])
+            if not achados:
+                ln.status = "PLACA NÃO ENCONTRADA NO TXT"
+                continue
+            iguais = [r for r in achados if parse_valor(r.valor) == ln.valor]
+            if not iguais:
+                ln.status = "VALOR NÃO CONFERE"
+                ln.obs.append("Valores da placa no TXT: " + "; ".join(
+                    r.valor or "(sem valor)" for r in achados))
+                continue
+            livres = [r for r in iguais if id(r) not in usados]
+            if not livres:
+                ln.status = f"REGISTRO JÁ USADO PELA LINHA {usados[id(iguais[0])]}"
+                continue
+            for r in livres:
+                if len(r.linhas) < 2:
+                    motivo = "registro incompleto (sem linha do valor)"
+                elif not r.cabecalho or not r.colunas:
+                    motivo = "cabeçalho da página não encontrado"
+                elif not r.rodape:
+                    motivo = "TXT sem o bloco TP REG final"
+                else:
+                    usados[id(r)] = ln.n
+                    ln.regs.append(r)
+                    continue
+                ln.obs.append(f"Registro da página {r.pagina} ignorado: {motivo}")
+            if not ln.regs:
+                ln.status = "NÃO GERADO: registro incompleto no TXT"
+
+    # 3) gerar os documentos
+    total = Counter(r.placa for ln in linhas for r in ln.regs)
+    vistas = Counter()
     pasta = Path(destino) / f"Geracao_{datetime.now():%Y%m%d_%H%M%S_%f}"
     pasta.mkdir(parents=True)
-    total, vistas = Counter(r.placa for r in validos), Counter()
-
-    conversor = ConversorPDF().__enter__() if pdf and validos else None
+    a_gerar = [(ln, r) for ln in linhas for r in ln.regs]
+    conversor = ConversorPDF().__enter__() if pdf and a_gerar else None
     try:
         with tempfile.TemporaryDirectory() as temp:
-            for i, reg in enumerate(validos):
+            for i, (ln, reg) in enumerate(a_gerar):
                 vistas[reg.placa] += 1
-                nome = reg.placa
-                if total[reg.placa] > 1:            # ABC1234_1, ABC1234_2...
-                    nome += f"_{vistas[reg.placa]}"
-                avisar(0.4 + 0.6 * i / len(validos),
-                       f"Gerando {nome} ({i + 1}/{len(validos)})")
+                nome = reg.placa + (f"_{vistas[reg.placa]}" if total[reg.placa] > 1 else "")
+                avisar(0.5 + 0.5 * i / len(a_gerar), f"Gerando {nome} ({i + 1}/{len(a_gerar)})")
                 try:
                     docx = Path(pasta if word else temp) / f"{nome}.docx"
                     montar_documento(modelo, reg, docx)
-                    feitos = [docx.name] if word else []
+                    if word:
+                        ln.docs.append(docx.name)
                     if pdf:
                         conversor.converter(docx, pasta / f"{nome}.pdf")
-                        feitos.append(f"{nome}.pdf")
-                    reg.saida, reg.status = ", ".join(feitos), "Gerado"
+                        ln.docs.append(f"{nome}.pdf")
                 except Exception as erro:
-                    reg.status = f"ERRO: {erro}"
+                    ln.status = f"ERRO: {erro}"
     finally:
         if conversor:
             conversor.__exit__(None, None, None)
+    for ln in linhas:
+        if ln.regs and not ln.status:
+            ln.status = "Gerado" if len(ln.regs) == 1 else f"Gerado ({len(ln.regs)} registros)"
 
-    faltantes = [p for p in placas if p not in {r.placa for r in registros}]
-    _salvar_resumo(pasta / "resumo.xlsx", registros, faltantes)
-    gerados = sum(r.status == "Gerado" for r in registros)
+    _salvar_resumo(pasta / "resumo.xlsx", linhas)
+    ok = sum(ln.status.startswith("Gerado") for ln in linhas)
     avisar(1, "Concluído")
-    return {"pasta": pasta, "gerados": gerados,
-            "falhas": len(registros) - gerados, "nao_encontradas": faltantes}
+    return {"pasta": pasta, "documentos": len(a_gerar), "linhas": len(linhas),
+            "gerados": ok, "problemas": len(linhas) - ok}
 
 
-def _salvar_resumo(caminho, registros, faltantes):
+def _salvar_resumo(caminho, linhas):
     wb = Workbook()
     ws = wb.active
     ws.title = "Resumo"
-    ws.append(["Placa", "Status", "Arquivo gerado", "TXT de origem", "Página",
-               "Data movimento", "Valor", "COD-CONF"])
-    for r in registros:
-        valor = float(r.valor.replace(".", "").replace(",", ".")) if r.valor else None
-        ws.append([r.placa, r.status, r.saida, r.arquivo,
-                   int(r.pagina) if r.pagina else None, r.data_mov, valor, r.cod_conf])
-        ws.cell(ws.max_row, 7).number_format = "#,##0.00"
-    for placa in faltantes:
-        ws.append([placa, "NÃO ENCONTRADA"])
-    for celula in ws[1]:
-        celula.font = Font(bold=True, color="FFFFFF")
-        celula.fill = PatternFill("solid", fgColor="CC092F")
-    for letra, largura in zip("ABCDEFGH", (12, 48, 30, 30, 9, 17, 14, 11)):
-        ws.column_dimensions[letra].width = largura
+    ws.append(["Linha", "Data (planilha)", "Valor (planilha)", "Placa", "Status", "Arquivos gerados",
+               "Pasta usada", "Dias após a data", "Origem", "Página", "Observações"])
+    for ln in linhas:
+        ws.append([
+            ln.n, ln.data or str(ln.bruto[0] or ""),
+            float(ln.valor) if ln.valor is not None else str(ln.bruto[1] or ""),
+            ln.placa or str(ln.bruto[2] or ""), ln.status, ", ".join(ln.docs),
+            ln.dia_pasta, ln.dias or None, ln.origem,
+            ", ".join(r.pagina for r in ln.regs), " | ".join(ln.obs)])
+        linha = ws.max_row
+        ws.cell(linha, 2).number_format = ws.cell(linha, 7).number_format = "dd/mm/yyyy"
+        ws.cell(linha, 3).number_format = "#,##0.00"
+        cor = "FBE9EC" if not ln.status.startswith("Gerado") else ("FFF4CE" if ln.dias > 1 else None)
+        if cor:
+            for c in ws[linha]:
+                c.fill = PatternFill("solid", fgColor=cor)
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="CC092F")
+    for letra, larg in zip("ABCDEFGHIJK", (7, 15, 15, 11, 44, 26, 13, 10, 52, 9, 60)):
+        ws.column_dimensions[letra].width = larg
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     wb.save(caminho)
