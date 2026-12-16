@@ -258,8 +258,13 @@ def achar_txt(raiz, dia_planilha, avisos):
     for n in range(1, MAX_DIAS + 1):
         d = dia_planilha + timedelta(days=n)
         alvo = d.strftime("%Y%m%d")
-        for ano in _filhos(raiz, lambda e: e.is_dir() and e.name.strip() == str(d.year)):
-            for mes in _filhos(ano.path, lambda e: e.is_dir() and re.match(rf"{d.month:02d}(?!\d)", e.name.strip())):
+        eh_ano = lambda e: e.is_dir() and e.name.strip() == str(d.year)
+        bases = []   # ano > mes  ou  ano > ano > mes (2023 e 2024)
+        for ano in _filhos(raiz, eh_ano):
+            bases.append(ano.path)
+            bases += [e.path for e in _filhos(ano.path, eh_ano)]
+        for base in bases:
+            for mes in _filhos(base, lambda e: e.is_dir() and re.match(rf"{d.month:02d}(?!\d)", e.name.strip())):
                 dias = _filhos(mes.path, lambda e: (e.is_dir() and e.name.strip() == alvo) or (
                     e.is_file() and e.name.lower().endswith(".zip") and e.name[:-4].strip() == alvo))
                 for e in sorted(dias, key=lambda e: not e.is_dir()):   # pasta antes do zip
