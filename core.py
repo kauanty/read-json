@@ -384,7 +384,7 @@ def _ler(caminho, placas, codificacao, progresso):
 def montar_documento(modelo, reg, destino):
     """Copia o modelo (cabeçalho/rodapé) e escreve o relatório no corpo."""
     doc = Document(str(modelo))
-    linhas = [*reg.cabecalho, "", *reg.colunas, "", *reg.rodape, "", *reg.linhas]
+    linhas = [*reg.cabecalho, "", *reg.rodape, "", *reg.colunas, "", *reg.linhas]
 
     # fonte monoespaçada no maior tamanho que caiba sem quebrar linha
     secao = doc.sections[0]
