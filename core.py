@@ -37,7 +37,7 @@ RE_DATA = re.compile(r"DATA\s+MOVIMENTO\s*:\s*(\d{2}/\d{2}/\d{4})")
 RE_TPREG = re.compile(r"^\s*TP\s*REG\b")
 
 MARCADOR = "{{CONTEUDO}}"
-NOME_TXT = "IPVA0610 Z-1ZMT0.txt"   # arquivo procurado em cada dia
+NOME_TXT = "IPVA0610_Z-1ZMT0.txt"   # arquivo procurado em cada dia
 MAX_DIAS = 7                        # quantos dias depois da data da planilha tentar
 
 
@@ -231,11 +231,16 @@ def _filhos(base, teste):
     return [e for e in entradas if teste(e)]
 
 
+def _chave(nome):
+    """Ignora maiúsculas, espaços e underscores: "IPVA0610 Z-1ZMT0" = "IPVA0610_Z-1ZMT0"."""
+    return re.sub(r"[\s_]+", "", nome.lower())
+
+
 def _txt_em_pasta(pasta):
-    alvo = NOME_TXT.lower()
+    alvo = _chave(NOME_TXT)
     for atual, subs, arquivos in os.walk(pasta):
         for a in sorted(arquivos):
-            if a.lower() == alvo:
+            if _chave(a) == alvo:
                 return Path(atual) / a
         if len(Path(atual).relative_to(pasta).parts) >= 3:
             subs.clear()
@@ -243,11 +248,11 @@ def _txt_em_pasta(pasta):
 
 
 def _txt_em_zip(caminho):
-    alvo = NOME_TXT.lower()
+    alvo = _chave(NOME_TXT)
     with zipfile.ZipFile(caminho) as zf:
         for info in zf.infolist():
             nome = PurePosixPath(info.filename.replace("\\", "/")).name
-            if not info.is_dir() and nome.lower() == alvo:
+            if not info.is_dir() and _chave(nome) == alvo:
                 return info.filename
     return None
 
@@ -279,7 +284,8 @@ def achar_txt(raiz, dia_planilha, avisos):
                             membro = _txt_em_zip(caminho)
                             if membro:
                                 return Origem(d, n, caminho, membro, f"{rel} > {membro}")
-                    except (OSError, zipfile.BadZipFile) as erro:
+                        avisos.append(f"{e.name}: encontrado, mas sem o arquivo '{NOME_TXT}'")
+                    except (OSError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as erro:
                         avisos.append(f"{e.name}: não foi possível abrir ({erro})")
     return None
 
@@ -483,7 +489,8 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
         origem, avisos = origens[ln.data]
         ln.obs += avisos
         if origem is None:
-            ln.status = (f"TXT NÃO ENCONTRADO (pastas de {ln.data + timedelta(days=1):%d/%m/%Y} "
+            ln.status = ("NÃO FOI POSSÍVEL ABRIR O ZIP (veja observações)" if any("abrir" in a for a in avisos)
+                         else f"TXT NÃO ENCONTRADO (pastas de {ln.data + timedelta(days=1):%d/%m/%Y} "
                          f"a {ln.data + timedelta(days=MAX_DIAS):%d/%m/%Y})")
             continue
         ln.origem, ln.dia_pasta, ln.dias = origem.rotulo, origem.dia, origem.dias
@@ -495,10 +502,16 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
     usados = {}
     for gi, (origem, lns) in enumerate(grupos.values()):
         placas = {ln.placa for ln in lns}
-        with tempfile.TemporaryDirectory() as temp:
-            arquivo = _preparar(origem, temp)
-            regs = ler_txt(arquivo, placas, lambda f: avisar(
-                0.08 + 0.42 * (gi + f) / len(grupos), f"Lendo {origem.dia:%d/%m/%Y}..."))
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                arquivo = _preparar(origem, temp)
+                regs = ler_txt(arquivo, placas, lambda f: avisar(
+                    0.08 + 0.42 * (gi + f) / len(grupos), f"Lendo {origem.dia:%d/%m/%Y}..."))
+        except Exception as erro:   # zip sem acesso, protegido por senha, arquivo bloqueado...
+            for ln in lns:
+                ln.status = "NÃO FOI POSSÍVEL LER O ARQUIVO (veja observações)"
+                ln.obs.append(f"{origem.rotulo}: {type(erro).__name__}: {erro}")
+            continue
         indice = {}
         for r in regs:
             r.arquivo, r.origem, r.dias = origem.rotulo, origem.rotulo, origem.dias
