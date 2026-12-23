@@ -214,6 +214,11 @@ def criar_modelo_planilha(caminho):
 
 
 # ---------------------------------------------------------------- pastas
+MESES = ("janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro")
+MAX_PROF = 9    # níveis de pasta/zip percorridos
+
+
 @dataclass
 class Origem:
     dia: date
@@ -223,71 +228,174 @@ class Origem:
     rotulo: str
 
 
-def _filhos(base, teste):
-    try:
-        entradas = sorted(os.scandir(base), key=lambda e: e.name.lower())
-    except OSError:
-        return []
-    return [e for e in entradas if teste(e)]
-
-
 def _chave(nome):
     """Ignora maiúsculas, espaços e underscores: "IPVA0610 Z-1ZMT0" = "IPVA0610_Z-1ZMT0"."""
     return re.sub(r"[\s_]+", "", nome.lower())
 
 
-def _txt_em_pasta(pasta):
-    alvo = _chave(NOME_TXT)
-    for atual, subs, arquivos in os.walk(pasta):
-        for a in sorted(arquivos):
-            if _chave(a) == alvo:
-                return Path(atual) / a
-        if len(Path(atual).relative_to(pasta).parts) >= 3:
-            subs.clear()
-    return None
+def _data_ok(a, m, d):
+    try:
+        dt = date(a, m, d)
+    except ValueError:
+        return None
+    return dt if 1990 <= a <= 2099 else None
 
 
-def _txt_em_zip(caminho):
-    alvo = _chave(NOME_TXT)
-    with zipfile.ZipFile(caminho) as zf:
-        for info in zf.infolist():
-            nome = PurePosixPath(info.filename.replace("\\", "/")).name
-            if not info.is_dir() and _chave(nome) == alvo:
-                return info.filename
-    return None
+def classificar(nome):
+    """Interpreta o nome de uma pasta ou zip.
+
+    ("dia", data)       20180406 / 16052019 / 06-04-2018 / 2018-04-06
+    ("mes", n, ano|None) 04-ABR / 04 - Abr / 04. ABRIL-2012 / 01-JANEIRO / janeiro
+    ("ano", ano)        2018 / EXERCÍCIO 2011
+    ("neutro",)         ESTADUAIS, CBARZÃO, PCON...
+    """
+    base = nome.strip()
+    if base.lower().endswith(".zip"):
+        base = base[:-4]
+    b = _norm(base)
+    m = re.match(r"(\d{4})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)", b)
+    if m and (d := _data_ok(int(m[1]), int(m[2]), int(m[3]))):
+        return ("dia", d)
+    m = re.match(r"(\d{2})[-_.]?(\d{2})[-_.]?(\d{4})(?!\d)", b)
+    if m and (d := _data_ok(int(m[3]), int(m[2]), int(m[1]))):
+        return ("dia", d)
+    m = re.fullmatch(r"(?:exercicio\s*)?((?:19|20)\d{2})", b)
+    if m:
+        return ("ano", int(m[1]))
+    m = re.match(r"(\d{1,2})(?!\d)", b)
+    n = int(m[1]) if m else 0
+    if not n:
+        n = next((i for i, mes in enumerate(MESES, 1) if re.match(rf"{mes}(?![a-z])", b)), 0)
+    if 1 <= n <= 12:
+        ano = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", b)
+        return ("mes", n, int(ano[1]) if ano else None)
+    return ("neutro",)
+
+
+@dataclass
+class _E:
+    nome: str
+    tipo: str                      # "dir", "zip" ou "arq"
+    rot: str
+    abrir: object = None           # lista os filhos (dir/zip)
+    caminho: Path | None = None
+    membro: str | None = None
+
+
+class Buscador:
+    """Procura o TXT de um dia em qualquer organização de pastas/zips.
+
+    Cada nível é reconhecido pelo nome (ano, mês ou dia, em vários formatos);
+    níveis de outro ano/mês/dia são descartados, e pastas sem data (ESTADUAIS,
+    CBARZÃO...) são atravessadas. O TXT só vale dentro de um nível do dia.
+    """
+
+    def __init__(self, raiz):
+        self.raiz = Path(raiz)
+        self._dirs, self._zips = {}, {}
+
+    # -- listagens (com cache, pois a rede é lenta)
+    def _entradas_dir(self, pasta, rot):
+        if pasta not in self._dirs:
+            saida = []
+            for e in sorted(os.scandir(pasta), key=lambda e: e.name.lower()):
+                p, r = Path(e.path), f"{rot}/{e.name}" if rot else e.name
+                if e.is_dir():
+                    saida.append(_E(e.name, "dir", r, lambda p=p, r=r: self._entradas_dir(p, r), p))
+                elif e.name.lower().endswith(".zip"):
+                    saida.append(_E(e.name, "zip", r, lambda p=p, r=r: self._entradas_zip(p, r), p))
+                else:
+                    saida.append(_E(e.name, "arq", r, None, p))
+            self._dirs[pasta] = saida
+        return self._dirs[pasta]
+
+    def _entradas_zip(self, zp, rot):
+        if zp not in self._zips:
+            arvore = {}
+            with zipfile.ZipFile(zp) as zf:
+                for info in zf.infolist():
+                    partes = [x for x in info.filename.replace("\\", "/").split("/") if x]
+                    if not partes:
+                        continue
+                    no = arvore
+                    for x in partes[:-1]:
+                        if not isinstance(no.get(x), dict):
+                            no[x] = {}
+                        no = no[x]
+                    if info.is_dir():
+                        no.setdefault(partes[-1], {})
+                    else:
+                        no[partes[-1]] = info.filename
+            if len(self._zips) >= 3:
+                self._zips.pop(next(iter(self._zips)))
+            self._zips[zp] = arvore
+        return self._entradas_arvore(zp, self._zips[zp], rot + " >", True)
+
+    def _entradas_arvore(self, zp, no, rot, topo):
+        saida = []
+        for nome, v in sorted(no.items(), key=lambda kv: kv[0].lower()):
+            r = f"{rot} {nome}" if topo else f"{rot}/{nome}"
+            if isinstance(v, dict):
+                saida.append(_E(nome, "dir", r, lambda v=v, r=r: self._entradas_arvore(zp, v, r, False)))
+            else:
+                saida.append(_E(nome, "arq", r, None, zp, v))
+        return saida
+
+    # -- busca
+    def achar(self, dia_planilha, avisos):
+        """TXT do dia seguinte; se não existir, dos próximos dias."""
+        raiz = self._entradas_dir(self.raiz, "")
+        for n in range(1, MAX_DIAS + 1):
+            d = dia_planilha + timedelta(days=n)
+            origem = self._buscar(raiz, d, False, 0, avisos)
+            if origem:
+                origem.dias = n
+                return origem
+        return None
+
+    def _buscar(self, entradas, d, no_dia, prof, avisos):
+        if no_dia:
+            alvo = [e for e in entradas if e.tipo == "arq" and _chave(e.nome) == _chave(NOME_TXT)]
+            if not alvo:                      # nome parecido (mesmo código IPVA0610)
+                parecidos = [e for e in entradas if e.tipo == "arq"
+                             and _chave(e.nome).startswith(_chave(NOME_TXT)[:8])]
+                if len(parecidos) == 1:
+                    alvo = parecidos
+                    avisos.append(f"Usado '{parecidos[0].nome}' (nome parecido com '{NOME_TXT}')")
+            if alvo:
+                e = alvo[0]
+                return Origem(d, 0, e.caminho, e.membro, e.rot)
+        if prof >= MAX_PROF:
+            return None
+        for e in sorted((e for e in entradas if e.tipo != "arq"), key=lambda e: e.tipo == "zip"):
+            k = classificar(e.nome)
+            entra_dia = no_dia
+            if k[0] == "dia":
+                if k[1] != d:
+                    continue
+                entra_dia = True
+            elif k[0] == "mes":
+                if no_dia or k[1] != d.month or (k[2] and k[2] != d.year):
+                    continue
+            elif k[0] == "ano":
+                if k[1] != d.year:
+                    continue
+            elif e.tipo == "zip":             # zip sem data no nome: não abre
+                continue
+            try:
+                achou = self._buscar(e.abrir(), d, entra_dia, prof + 1, avisos)
+            except (OSError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as erro:
+                avisos.append(f"{e.nome}: não foi possível abrir ({erro})")
+                continue
+            if achou:
+                return achou
+            if entra_dia and not no_dia:
+                avisos.append(f"{e.nome}: encontrado, mas sem o arquivo '{NOME_TXT}'")
+        return None
 
 
 def achar_txt(raiz, dia_planilha, avisos):
-    """Procura o TXT do dia seguinte e, se não houver, dos próximos dias."""
-    raiz = Path(raiz)
-    for n in range(1, MAX_DIAS + 1):
-        d = dia_planilha + timedelta(days=n)
-        alvo = d.strftime("%Y%m%d")
-        eh_ano = lambda e: e.is_dir() and e.name.strip() == str(d.year)
-        bases = []   # ano > mes  ou  ano > ano > mes (2023 e 2024)
-        for ano in _filhos(raiz, eh_ano):
-            bases.append(ano.path)
-            bases += [e.path for e in _filhos(ano.path, eh_ano)]
-        for base in bases:
-            for mes in _filhos(base, lambda e: e.is_dir() and re.match(rf"{d.month:02d}(?!\d)", e.name.strip())):
-                dias = _filhos(mes.path, lambda e: (e.is_dir() and e.name.strip() == alvo) or (
-                    e.is_file() and e.name.lower().endswith(".zip") and e.name[:-4].strip() == alvo))
-                for e in sorted(dias, key=lambda e: not e.is_dir()):   # pasta antes do zip
-                    caminho = Path(e.path)
-                    rel = caminho.relative_to(raiz)
-                    try:
-                        if e.is_dir():
-                            txt = _txt_em_pasta(caminho)
-                            if txt:
-                                return Origem(d, n, txt, None, str(txt.relative_to(raiz)))
-                        else:
-                            membro = _txt_em_zip(caminho)
-                            if membro:
-                                return Origem(d, n, caminho, membro, f"{rel} > {membro}")
-                        avisos.append(f"{e.name}: encontrado, mas sem o arquivo '{NOME_TXT}'")
-                    except (OSError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as erro:
-                        avisos.append(f"{e.name}: não foi possível abrir ({erro})")
-    return None
+    return Buscador(raiz).achar(dia_planilha, avisos)
 
 
 def _preparar(origem, temp):
@@ -480,11 +588,12 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
     # 1) localizar o TXT de cada data
     pendentes = [ln for ln in linhas if not ln.status]
     origens, grupos = {}, {}
+    busca = Buscador(raiz)
     datas = sorted({ln.data for ln in pendentes})
     for i, d in enumerate(datas):
         avisar(0.08 * i / max(len(datas), 1), f"Procurando pasta de {d:%d/%m/%Y}...")
         avisos = []
-        origens[d] = (achar_txt(raiz, d, avisos), avisos)
+        origens[d] = (busca.achar(d, avisos), avisos)
     for ln in pendentes:
         origem, avisos = origens[ln.data]
         ln.obs += avisos

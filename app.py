@@ -80,8 +80,9 @@ class App(ctk.CTk):
         self.lbl_raiz = ctk.CTkLabel(c, anchor="w", justify="left", wraplength=680)
         self.lbl_raiz.pack(fill="x", padx=12, pady=(4, 0))
         ctk.CTkLabel(c, anchor="w", text_color=CINZA, wraplength=680, justify="left",
-                     text="Escolha a pasta que contém as pastas de ano (2021, 2022...). O sistema busca "
-                          f"'{core.NOME_TXT}' no dia seguinte à data da planilha.").pack(
+                     text="Escolha a pasta 'CBAZÃO E PCON' (a que contém os anos). O sistema reconhece ano, mês e dia "
+                          f"em vários formatos, em pasta ou zip, e busca '{core.NOME_TXT}' no dia seguinte "
+                          "à data da planilha.").pack(
             fill="x", padx=12, pady=(0, 8))
         self.mostrar_raiz()
 
@@ -207,13 +208,13 @@ class App(ctk.CTk):
             messagebox.showwarning("Atenção", falta)
             return
         try:
-            anos = any(p.is_dir() and p.name.strip().isdigit() for p in self.raiz.iterdir())
+            anos = any(core.classificar(p.name)[0] == "ano" for p in self.raiz.iterdir())
         except OSError as erro:
             messagebox.showerror("Erro", f"Não foi possível acessar a pasta de pesquisa:\n{erro}")
             return
         if not anos and not messagebox.askyesno(
                 "Pasta de pesquisa",
-                "Essa pasta não parece ter pastas de ano (2021, 2022...).\n\nContinuar mesmo assim?"):
+                "Essa pasta não parece ter pastas de ano (2021, 2022, EXERCÍCIO 2011...).\n\nContinuar mesmo assim?"):
             return
         self.travar(True)
         self.barra.set(0)
