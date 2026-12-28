@@ -151,6 +151,15 @@ def _linhas_brutas(caminho):
     return [tuple(l) for l in csv.reader(io.StringIO(texto), delimiter=delim)]
 
 
+def _coluna_placa(linhas, excluir):
+    pontos = {}
+    for l in linhas:
+        for j, c in enumerate(l):
+            if j not in excluir and parse_placa(c):
+                pontos[j] = pontos.get(j, 0) + 1
+    return max(pontos, key=pontos.get) if pontos else None
+
+
 def ler_planilha(caminho):
     """Lê Data, Valor e Placa. Aceita cabeçalho ou colunas na ordem Data, Valor, Placa."""
     brutas = _linhas_brutas(caminho)
@@ -160,8 +169,11 @@ def ler_planilha(caminho):
             continue
         nomes = [_norm(c) for c in l]
         achou = {k: next((j for j, nm in enumerate(nomes) if k in nm), None) for k in cols}
-        if all(j is not None for j in achou.values()):
-            cols, inicio = achou, i + 1
+        if achou["data"] is not None and achou["valor"] is not None:
+            if achou["placa"] is None:     # cabeçalho diferente (ex.: "PLANILHA"): acha pelo conteúdo
+                achou["placa"] = _coluna_placa(brutas[i + 1:i + 80], (achou["data"], achou["valor"]))
+            if achou["placa"] is not None:
+                cols, inicio = achou, i + 1
         break
 
     linhas = []
@@ -217,6 +229,8 @@ def criar_modelo_planilha(caminho):
 MESES = ("janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho",
          "agosto", "setembro", "outubro", "novembro", "dezembro")
 MAX_PROF = 9    # níveis de pasta/zip percorridos
+# arquivo antigo: "IPVA0610 ZMT0 (ONLINE SP)_27" (27 = dia da data da planilha)
+RE_ONLINE = re.compile(r"ipva0610zmt0\(onlinesp\)(\d{1,2})(?:\.txt)?")
 
 
 @dataclass
@@ -343,53 +357,74 @@ class Buscador:
 
     # -- busca
     def achar(self, dia_planilha, avisos):
-        """TXT do dia seguinte; se não existir, dos próximos dias."""
+        """Regra principal: TXT do dia seguinte (ou dos próximos dias).
+        Se não houver, regra antiga: 'IPVA0610 ZMT0 (ONLINE SP)_DD', com DD = dia da planilha."""
         raiz = self._entradas_dir(self.raiz, "")
         for n in range(1, MAX_DIAS + 1):
-            d = dia_planilha + timedelta(days=n)
-            origem = self._buscar(raiz, d, False, 0, avisos)
+            origem = self._buscar(raiz, dia_planilha + timedelta(days=n), (False, False), 0, avisos, None)
+            if origem:
+                origem.dias = n
+                return origem
+        for n in range(0, MAX_DIAS + 1):
+            origem = self._buscar(raiz, dia_planilha + timedelta(days=n), (False, False), 0, avisos, dia_planilha)
             if origem:
                 origem.dias = n
                 return origem
         return None
 
-    def _buscar(self, entradas, d, no_dia, prof, avisos):
-        if no_dia:
-            alvo = [e for e in entradas if e.tipo == "arq" and _chave(e.nome) == _chave(NOME_TXT)]
-            if not alvo:                      # nome parecido (mesmo código IPVA0610)
-                parecidos = [e for e in entradas if e.tipo == "arq"
-                             and _chave(e.nome).startswith(_chave(NOME_TXT)[:8])]
-                if len(parecidos) == 1:
-                    alvo = parecidos
-                    avisos.append(f"Usado '{parecidos[0].nome}' (nome parecido com '{NOME_TXT}')")
-            if alvo:
-                e = alvo[0]
+    def _arquivo(self, entradas, avisos, ref, no_dia):
+        arqs = [e for e in entradas if e.tipo == "arq"]
+        if ref is not None:                   # regra antiga: o sufixo _DD é o dia da planilha
+            for e in arqs:
+                m = RE_ONLINE.fullmatch(_chave(e.nome))
+                if m and int(m[1]) == ref.day:
+                    return e
+            return None
+        if not no_dia:
+            return None
+        alvo = [e for e in arqs if _chave(e.nome) == _chave(NOME_TXT)]
+        if not alvo:                          # nome parecido (mesmo código IPVA0610)
+            parecidos = [e for e in arqs if _chave(e.nome).startswith(_chave(NOME_TXT)[:8])
+                         and not RE_ONLINE.fullmatch(_chave(e.nome))]
+            if len(parecidos) == 1:
+                alvo = parecidos
+                avisos.append(f"Usado '{parecidos[0].nome}' (nome parecido com '{NOME_TXT}')")
+        return alvo[0] if alvo else None
+
+    def _buscar(self, entradas, d, est, prof, avisos, ref):
+        """est = (dentro do dia, dentro do mês). ref=None: regra principal."""
+        no_dia, no_mes = est
+        if no_dia or (ref is not None and no_mes):
+            e = self._arquivo(entradas, avisos, ref, no_dia)
+            if e:
                 return Origem(d, 0, e.caminho, e.membro, e.rot)
         if prof >= MAX_PROF:
             return None
+        base = ref or d                       # data que vale para conferir ano e mês
         for e in sorted((e for e in entradas if e.tipo != "arq"), key=lambda e: e.tipo == "zip"):
             k = classificar(e.nome)
-            entra_dia = no_dia
+            novo = est
             if k[0] == "dia":
                 if k[1] != d:
                     continue
-                entra_dia = True
+                novo = (True, no_mes)
             elif k[0] == "mes":
-                if no_dia or k[1] != d.month or (k[2] and k[2] != d.year):
+                if no_dia or k[1] != base.month or (k[2] and k[2] != base.year):
                     continue
+                novo = (no_dia, True)
             elif k[0] == "ano":
-                if k[1] != d.year:
+                if k[1] != base.year:
                     continue
             elif e.tipo == "zip":             # zip sem data no nome: não abre
                 continue
             try:
-                achou = self._buscar(e.abrir(), d, entra_dia, prof + 1, avisos)
+                achou = self._buscar(e.abrir(), d, novo, prof + 1, avisos, ref)
             except (OSError, zipfile.BadZipFile, NotImplementedError, RuntimeError) as erro:
                 avisos.append(f"{e.nome}: não foi possível abrir ({erro})")
                 continue
             if achou:
                 return achou
-            if entra_dia and not no_dia:
+            if ref is None and novo[0] and not no_dia:
                 avisos.append(f"{e.nome}: encontrado, mas sem o arquivo '{NOME_TXT}'")
         return None
 
