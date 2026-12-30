@@ -87,7 +87,7 @@ class App(ctk.CTk):
         self.mostrar_raiz()
 
         # 2. planilha
-        c = self.cartao("2. Planilha (Data, Valor e Placa)")
+        c = self.cartao("2. Planilha (Data, Valor, Placa e/ou Renavam)")
         linha = ctk.CTkFrame(c, fg_color="transparent")
         linha.pack(fill="x", padx=12)
         self.botao(linha, "Selecionar planilha", self.escolher_planilha).pack(side="left")

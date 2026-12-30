@@ -20,6 +20,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Pt
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 from openpyxl.utils.datetime import from_excel, to_excel
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Font, PatternFill
@@ -29,6 +30,7 @@ RE_PLACA = re.compile(PLACA)
 # 1a linha do registro: TP REG (valor variável), banco, agência, data ...
 RE_INICIO = re.compile(r"^\s*\d{2}\s+\d{3}\s+\d{4}\s+\d{8}\b")
 # ... terminando em PLACA + MUNIC
+RE_RENAVAM = re.compile(r"(?<!\d)(\d{14})(?!\d)")   # campo RENAVAM/CPF/CNPJ (14 posições)
 RE_PLACA_REG = re.compile(rf"\s({PLACA})\s+\d{{4}}\s*$")
 # 2a linha do registro: VLR TOTAL + COD-CONF
 RE_VALOR = re.compile(r"^\s*(\d[\d.]*,\d{2})\s+(\d{2})\b")
@@ -57,6 +59,7 @@ class Registro:
     status: str = ""
     origem: str = ""
     dias: int = 0
+    renavam: str = ""
 
 
 # ---------------------------------------------------------------- planilha
@@ -66,6 +69,8 @@ class Linha:
     data: date | None = None
     valor: Decimal | None = None
     placa: str = ""
+    renavam: str = ""
+    achado_por: str = ""
     bruto: tuple = ()
     status: str = ""
     obs: list = field(default_factory=list)
@@ -131,6 +136,19 @@ def parse_placa(v):
     return s if RE_PLACA.fullmatch(s) else None
 
 
+def parse_renavam(v):
+    """Só dígitos, sem zeros à esquerda (o TXT guarda com 14 posições)."""
+    if v is None or isinstance(v, bool):
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return re.sub(r"\D", "", str(v)).lstrip("0")
+
+
+def _renavam_ok(bruto, norm):
+    return not re.search(r"[A-Za-z]", str(bruto)) and 6 <= len(norm) <= 14
+
+
 def _linhas_brutas(caminho):
     caminho = Path(caminho)
     if caminho.suffix.lower() in (".xlsx", ".xlsm"):
@@ -161,9 +179,9 @@ def _coluna_placa(linhas, excluir):
 
 
 def ler_planilha(caminho):
-    """Lê Data, Valor e Placa. Aceita cabeçalho ou colunas na ordem Data, Valor, Placa."""
+    """Lê Data, Valor, Placa e Renavam (placa ou renavam). Aceita cabeçalho ou a ordem Data, Valor, Placa, Renavam."""
     brutas = _linhas_brutas(caminho)
-    cols, inicio = {"data": 0, "valor": 1, "placa": 2}, 0
+    cols, inicio = {"data": 0, "valor": 1, "placa": 2, "renavam": 3}, 0
     for i, l in enumerate(brutas):
         if all(c in (None, "") for c in l):
             continue
@@ -171,21 +189,34 @@ def ler_planilha(caminho):
         achou = {k: next((j for j, nm in enumerate(nomes) if k in nm), None) for k in cols}
         if achou["data"] is not None and achou["valor"] is not None:
             if achou["placa"] is None:     # cabeçalho diferente (ex.: "PLANILHA"): acha pelo conteúdo
-                achou["placa"] = _coluna_placa(brutas[i + 1:i + 80], (achou["data"], achou["valor"]))
-            if achou["placa"] is not None:
+                usadas = tuple(j for j in achou.values() if j is not None)
+                achou["placa"] = _coluna_placa(brutas[i + 1:i + 80], usadas)
+            if achou["placa"] is not None or achou["renavam"] is not None:
                 cols, inicio = achou, i + 1
         break
 
     linhas = []
     for i in range(inicio, len(brutas)):
         l = brutas[i]
-        d, v, p = (l[cols[k]] if cols[k] < len(l) else None for k in ("data", "valor", "placa"))
-        if all(c is None or str(c).strip() == "" for c in (d, v, p)):
+        d, v, p, rn = (l[cols[k]] if cols[k] is not None and cols[k] < len(l) else None
+                       for k in ("data", "valor", "placa", "renavam"))
+        vazio = lambda c: c is None or str(c).strip() == ""
+        if all(vazio(c) for c in (d, v, p, rn)):
             continue
-        ln = Linha(i + 1, bruto=(d, v, p))
-        ln.data, ln.valor, ln.placa = parse_data(d), parse_valor(v), parse_placa(p) or ""
-        erros = [txt for ok, txt in ((ln.data, "DATA INVÁLIDA"), (ln.valor is not None, "VALOR INVÁLIDO"),
-                                     (ln.placa, "PLACA INVÁLIDA (7 caracteres)")) if not ok]
+        ln = Linha(i + 1, bruto=(d, v, p, rn))
+        ln.data, ln.valor = parse_data(d), parse_valor(v)
+        ln.placa, ln.renavam = parse_placa(p) or "", parse_renavam(rn)
+        erros = []
+        if not ln.data:
+            erros.append("DATA INVÁLIDA")
+        if ln.valor is None:
+            erros.append("VALOR INVÁLIDO")
+        if not vazio(p) and not ln.placa:
+            erros.append("PLACA INVÁLIDA (7 caracteres)")
+        if not vazio(rn) and not _renavam_ok(rn, ln.renavam):
+            erros.append("RENAVAM INVÁLIDO")
+        if vazio(p) and vazio(rn):
+            erros.append("INFORME PLACA OU RENAVAM")
         ln.status = "; ".join(erros)
         linhas.append(ln)
     return linhas
@@ -196,17 +227,17 @@ def criar_modelo_planilha(caminho):
     wb = Workbook()
     ws = wb.active
     ws.title = "Dados"
-    ws.append(["Data", "Valor", "Placa"])
+    ws.append(["Data", "Valor", "Placa", "Renavam"])
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor="CC092F")
-    for letra, larg in zip("ABC", (16, 16, 14)):
+    for letra, larg in zip("ABCD", (16, 16, 14, 18)):
         ws.column_dimensions[letra].width = larg
     ultimo = 3000
     for r in range(2, ultimo + 1):
         ws.cell(r, 1).number_format = "dd/mm/yyyy"
         ws.cell(r, 2).number_format = "#,##0.00"
-        ws.cell(r, 3).number_format = "@"
+        ws.cell(r, 3).number_format = ws.cell(r, 4).number_format = "@"
     regras = (
         ("A", dict(type="date", operator="between", formula1=str(int(to_excel(datetime(2000, 1, 1)))),
                    formula2=str(int(to_excel(datetime(2099, 12, 31))))),
@@ -215,12 +246,16 @@ def criar_modelo_planilha(caminho):
          "Informe um valor numérico, por exemplo 1234,56."),
         ("C", dict(type="textLength", operator="equal", formula1="7"),
          "A placa deve ter exatamente 7 caracteres (sem hífen)."),
+        ("D", dict(type="textLength", operator="between", formula1="6", formula2="14"),
+         "O renavam deve ter somente números (6 a 14 dígitos)."),
     )
     for col, args, msg in regras:
         dv = DataValidation(allow_blank=True, showErrorMessage=True, errorTitle="Valor inválido",
                             error=msg, **args)
         dv.add(f"{col}2:{col}{ultimo}")
         ws.add_data_validation(dv)
+    ws["C1"].comment = Comment("Preencha a placa OU o renavam (ou os dois).", "Modelo")
+    ws["D1"].comment = Comment("Preencha a placa OU o renavam (ou os dois).", "Modelo")
     ws.freeze_panes = "A2"
     wb.save(caminho)
 
@@ -443,16 +478,16 @@ def _preparar(origem, temp):
 
 
 # ---------------------------------------------------------------- leitura
-def ler_txt(caminho, placas, progresso=None):
-    """Lê um TXT e devolve os registros das placas pedidas."""
+def ler_txt(caminho, placas, renavams=(), progresso=None):
+    """Lê um TXT e devolve os registros das placas e/ou renavams pedidos."""
     for codificacao in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            return _ler(Path(caminho), set(placas), codificacao, progresso)
+            return _ler(Path(caminho), set(placas), set(renavams), codificacao, progresso)
         except UnicodeDecodeError:
             continue
 
 
-def _ler(caminho, placas, codificacao, progresso):
+def _ler(caminho, placas, renavams, codificacao, progresso):
     registros, sem_rodape = [], []
     cabecalho, colunas = [], []
     pagina = data_mov = titulo_rodape = ""
@@ -493,9 +528,12 @@ def _ler(caminho, placas, codificacao, progresso):
             if RE_INICIO.match(linha):
                 modo, pendente, completado = None, None, None
                 achou = RE_PLACA_REG.search(linha)
-                if achou and achou[1] in placas:
-                    pendente = Registro(achou[1], caminho.name, pagina, data_mov,
-                                        list(cabecalho), list(colunas), [linha])
+                placa = achou[1] if achou else ""
+                achou = RE_RENAVAM.search(linha)
+                renavam = achou[1].lstrip("0") if achou else ""
+                if (placa and placa in placas) or (renavam and renavam in renavams):
+                    pendente = Registro(placa, caminho.name, pagina, data_mov,
+                                        list(cabecalho), list(colunas), [linha], renavam=renavam)
                     registros.append(pendente)
                     sem_rodape.append(pendente)
                 continue
@@ -595,6 +633,10 @@ class ConversorPDF:
 
 
 # ---------------------------------------------------------------- processo
+def _nome_base(reg):
+    return reg.placa or f"RENAVAM_{reg.renavam}"
+
+
 def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
     """Lê a planilha, localiza o TXT de cada data e gera um documento por registro."""
     avisar = avisar or (lambda *_: None)
@@ -614,7 +656,7 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
     for ln in linhas:
         if ln.status:
             continue
-        chave = (ln.data, ln.valor, ln.placa)
+        chave = (ln.data, ln.valor, ln.placa, ln.renavam)
         if chave in vistas_linha:
             ln.status = f"LINHA DUPLICADA (igual à linha {vistas_linha[chave]})"
         else:
@@ -642,34 +684,49 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
             ln.obs.append(f"Dados na pasta de {origem.dia:%d/%m/%Y} ({origem.dias} dias após a data)")
         grupos.setdefault((str(origem.caminho), origem.membro), (origem, []))[1].append(ln)
 
-    # 2) ler cada TXT uma vez e casar placa + valor
+    # 2) ler cada TXT uma vez e casar placa (ou renavam) + valor
     usados = {}
     for gi, (origem, lns) in enumerate(grupos.values()):
-        placas = {ln.placa for ln in lns}
+        placas = {ln.placa for ln in lns if ln.placa}
+        renavams = {ln.renavam for ln in lns if ln.renavam}
         try:
             with tempfile.TemporaryDirectory() as temp:
                 arquivo = _preparar(origem, temp)
-                regs = ler_txt(arquivo, placas, lambda f: avisar(
+                regs = ler_txt(arquivo, placas, renavams, lambda f: avisar(
                     0.08 + 0.42 * (gi + f) / len(grupos), f"Lendo {origem.dia:%d/%m/%Y}..."))
         except Exception as erro:   # zip sem acesso, protegido por senha, arquivo bloqueado...
             for ln in lns:
                 ln.status = "NÃO FOI POSSÍVEL LER O ARQUIVO (veja observações)"
                 ln.obs.append(f"{origem.rotulo}: {type(erro).__name__}: {erro}")
             continue
-        indice = {}
+        por_placa, por_renavam = {}, {}
         for r in regs:
             r.arquivo, r.origem, r.dias = origem.rotulo, origem.rotulo, origem.dias
-            indice.setdefault(r.placa, []).append(r)
+            if r.placa:
+                por_placa.setdefault(r.placa, []).append(r)
+            if r.renavam:
+                por_renavam.setdefault(r.renavam, []).append(r)
         for ln in lns:
-            achados = indice.get(ln.placa, [])
-            if not achados:
-                ln.status = "PLACA NÃO ENCONTRADA NO TXT"
+            tentativas = []                       # placa primeiro; se não achar, renavam
+            if ln.placa:
+                tentativas.append(("placa", por_placa.get(ln.placa, [])))
+            if ln.renavam:
+                tentativas.append(("renavam", por_renavam.get(ln.renavam, [])))
+            todos = [r for _, achados in tentativas for r in achados]
+            if not todos:
+                ln.status = ("PLACA E RENAVAM NÃO ENCONTRADOS NO TXT" if len(tentativas) == 2 else
+                             "PLACA NÃO ENCONTRADA NO TXT" if ln.placa else "RENAVAM NÃO ENCONTRADO NO TXT")
                 continue
-            iguais = [r for r in achados if parse_valor(r.valor) == ln.valor]
+            iguais = []
+            for nome_busca, achados in tentativas:
+                iguais = [r for r in achados if parse_valor(r.valor) == ln.valor]
+                if iguais:
+                    ln.achado_por = nome_busca
+                    break
             if not iguais:
                 ln.status = "VALOR NÃO CONFERE"
-                ln.obs.append("Valores da placa no TXT: " + "; ".join(
-                    r.valor or "(sem valor)" for r in achados))
+                valores = list(dict.fromkeys(r.valor or "(sem valor)" for r in todos))
+                ln.obs.append("Valores no TXT: " + "; ".join(valores))
                 continue
             livres = [r for r in iguais if id(r) not in usados]
             if not livres:
@@ -691,7 +748,7 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
                 ln.status = "NÃO GERADO: registro incompleto no TXT"
 
     # 3) gerar os documentos
-    total = Counter(r.placa for ln in linhas for r in ln.regs)
+    total = Counter(_nome_base(r) for ln in linhas for r in ln.regs)
     vistas = Counter()
     pasta = Path(destino) / f"Geracao_{datetime.now():%Y%m%d_%H%M%S_%f}"
     pasta.mkdir(parents=True)
@@ -700,8 +757,9 @@ def gerar(planilha, raiz, modelo, destino, word=True, pdf=False, avisar=None):
     try:
         with tempfile.TemporaryDirectory() as temp:
             for i, (ln, reg) in enumerate(a_gerar):
-                vistas[reg.placa] += 1
-                nome = reg.placa + (f"_{vistas[reg.placa]}" if total[reg.placa] > 1 else "")
+                base = _nome_base(reg)
+                vistas[base] += 1
+                nome = base + (f"_{vistas[base]}" if total[base] > 1 else "")
                 avisar(0.5 + 0.5 * i / len(a_gerar), f"Gerando {nome} ({i + 1}/{len(a_gerar)})")
                 try:
                     docx = Path(pasta if word else temp) / f"{nome}.docx"
@@ -731,18 +789,19 @@ def _salvar_resumo(caminho, linhas):
     wb = Workbook()
     ws = wb.active
     ws.title = "Resumo"
-    ws.append(["Linha", "Data (planilha)", "Valor (planilha)", "Placa", "Status", "Arquivos gerados",
-               "Pasta usada", "Dias após a data", "Origem", "Página", "Observações"])
+    ws.append(["Linha", "Data (planilha)", "Valor (planilha)", "Placa", "Renavam", "Status", "Arquivos gerados",
+               "Pasta usada", "Dias após a data", "Origem", "Página", "Encontrado por", "Observações"])
     for ln in linhas:
         ws.append([
             ln.n, ln.data or str(ln.bruto[0] or ""),
             float(ln.valor) if ln.valor is not None else str(ln.bruto[1] or ""),
-            ln.placa or str(ln.bruto[2] or ""), ln.status, ", ".join(ln.docs),
-            ln.dia_pasta, ln.dias or None, ln.origem,
-            ", ".join(r.pagina for r in ln.regs), " | ".join(ln.obs)])
+            ln.placa or str(ln.bruto[2] or ""), ln.renavam or str(ln.bruto[3] or ""),
+            ln.status, ", ".join(ln.docs), ln.dia_pasta, ln.dias or None, ln.origem,
+            ", ".join(r.pagina for r in ln.regs), ln.achado_por, " | ".join(ln.obs)])
         linha = ws.max_row
-        ws.cell(linha, 2).number_format = ws.cell(linha, 7).number_format = "dd/mm/yyyy"
+        ws.cell(linha, 2).number_format = ws.cell(linha, 8).number_format = "dd/mm/yyyy"
         ws.cell(linha, 3).number_format = "#,##0.00"
+        ws.cell(linha, 5).number_format = "@"
         cor = "FBE9EC" if not ln.status.startswith("Gerado") else ("FFF4CE" if ln.dias > 1 else None)
         if cor:
             for c in ws[linha]:
@@ -750,7 +809,7 @@ def _salvar_resumo(caminho, linhas):
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor="CC092F")
-    for letra, larg in zip("ABCDEFGHIJK", (7, 15, 15, 11, 44, 26, 13, 10, 52, 9, 60)):
+    for letra, larg in zip("ABCDEFGHIJKLM", (7, 15, 15, 11, 15, 44, 26, 13, 10, 52, 9, 13, 60)):
         ws.column_dimensions[letra].width = larg
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
